@@ -90,6 +90,7 @@ On platform version V2, AgentCore Runtime can call a [build warmup hook](https:/
 ```typescript
 import { readFile } from 'fs/promises'
 import { BedrockAgentCoreApp } from 'bedrock-agentcore/runtime'
+import { loadModel, type Model } from './model' // your own model loader
 
 let model: Model | undefined
 
@@ -176,7 +177,7 @@ const agent = new Agent({
 npm install bedrock-agentcore
 ```
 
-**Prerequisites:** Node.js 20+, [AWS credentials](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html), [AgentCore access](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/agentcore-regions.html)
+**Prerequisites:** Node.js 20+, [AWS credentials](https://docs.aws.amazon.com/sdk-for-javascript/v3/developer-guide/setting-credentials-node.html), [AgentCore access](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/agentcore-regions.html)
 
 ---
 
