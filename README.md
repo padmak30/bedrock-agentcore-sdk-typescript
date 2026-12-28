@@ -138,7 +138,7 @@ await client.send(
 
 ## Tools
 
-Give your agent secure code execution with three lines:
+Give your agent secure code execution in three lines:
 
 ```typescript
 import { CodeInterpreterTools } from 'bedrock-agentcore/experimental/code-interpreter/strands'
