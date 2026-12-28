@@ -1,19 +1,27 @@
-# Ask a Strands Factory deployment to work on an issue or pull request from GitHub Actions.
+# Example: start a Strands Factory run from GitHub Actions (stage setting `githubOidc`). Copy to
+# .github/workflows/invoke-factory.yml in a repository the stage lists: the factory's Actions
+# ingress admits only the workflow files `githubOidc.workflows` names (default: this one).
 #
-# Comment "/factory <request>" on an issue or pull request (write access required), or run the
-# workflow by hand. The job assumes the deployment's invoke role through GitHub OIDC and starts a run
-# in the item's session; the agent replies on the issue or pull request itself.
+# Repository settings:
+#   secrets.FACTORY_INVOKE_ROLE_ARN   the GitHubOidc stack's GitHubInvokeRoleArn output
+#   vars.FACTORY_INGRESS_FUNCTION     its ActionsIngressFunctionName output
+#   vars.FACTORY_AUDIENCE             its ActionsIngressAudience output (default <name>-<env>)
+#   vars.FACTORY_REGION               the stage's region, e.g. us-west-2
 #
-# Repository settings (Settings > Secrets and variables > Actions):
-#   secret   FACTORY_INVOKE_ROLE_ARN  the deployment's GitHub invoke role
-#   variable FACTORY_RUNTIME_ARN      the deployment's agent runtime ARN
-#   variable FACTORY_REGION           its AWS region
+# Two OIDC tokens, for two audiences. The sts.amazonaws.com one buys the invoke role, which may
+# only call the ingress Lambda. The FACTORY_AUDIENCE one goes to the ingress, which verifies it
+# (signature, repository, workflow file, branch, no pull request trigger) and builds the agent's
+# request itself: this workflow sends only a prompt and a session in its own repository, so the run
+# belongs to the repository's workflow, never to a person. Neither token can be used for the other.
 #
-# The role trusts this repository's default-branch jobs and never a pull_request run. It cannot tell
-# who triggered a job, and an issue comment runs on the default branch for anyone who can comment, so
-# the job checks the commenter's permission before it assumes the role.
+# The role's trust and the ingress know the repository and workflow, not who triggered the job: an
+# issue comment runs on the default branch for anyone who can comment. So the job checks the
+# commenter's permission first, as the AgentCore SDK repositories do (check-collaborator). A
+# workflow_dispatch already needs write access to start.
+#
+# Mentioning the bot on an issue or pull request needs no workflow: the factory's mention poller
+# answers those. Use a workflow for what the poller does not see, such as an issue being opened.
 name: Strands Factory
-
 on:
   issue_comment:
     types: [created]
@@ -27,19 +35,18 @@ on:
         description: What to ask the agent
         required: true
         type: string
-
 permissions:
   contents: read
-
 jobs:
   invoke:
     # Comments that start with /factory, or a manual run.
     if: github.event_name == 'workflow_dispatch' || startsWith(github.event.comment.body, '/factory ')
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # A launch waits for the agent runtime to accept the run, which a cold start can take minutes.
+    timeout-minutes: 8
     permissions:
       contents: read
-      id-token: write # for the OIDC token; nothing else is granted to the job's GITHUB_TOKEN
+      id-token: write # for the OIDC tokens; nothing else is granted to the job's GITHUB_TOKEN
     steps:
       - name: Require write access for comment triggers
         if: github.event_name == 'issue_comment'
@@ -53,41 +60,32 @@ jobs:
             admin|maintain|write) echo "${COMMENTER} has ${permission} access" ;;
             *) echo "::error::${COMMENTER} has ${permission:-no} access; write access is required"; exit 1 ;;
           esac
-
       - name: Build the request
         env:
           REPO: ${{ github.repository }}
-          WORKFLOW: ${{ github.workflow_ref }}
           NUMBER: ${{ inputs.number || github.event.issue.number }}
           IS_PR: ${{ github.event.issue.pull_request && 'true' || 'false' }}
           COMMENT: ${{ github.event.comment.body }}
           DISPATCH_PROMPT: ${{ inputs.prompt }}
+          AUDIENCE: ${{ vars.FACTORY_AUDIENCE }}
         run: |
           set -euo pipefail
           [[ "${NUMBER}" =~ ^[1-9][0-9]{0,9}$ ]] || { echo "::error::bad issue number"; exit 1; }
-          # The factory's session id for this item, so the run joins the session a mention would.
-          repo_lc="$(printf '%s' "${REPO}" | tr '[:upper:]' '[:lower:]')"
-          digest="$(printf '%s' "${repo_lc}" | sha256sum | cut -c1-8)"
           kind=issue
           [ "${IS_PR}" = true ] && kind=pr
-          session="gh-${repo_lc//\//-}-${digest}-${kind}-${NUMBER}"
-          # AgentCore needs session ids of at least 33 characters; pad as the factory does.
-          runtime_session="${session}"
-          if [ "${#runtime_session}" -lt 33 ]; then
-            runtime_session="${runtime_session}-$(printf '0%.0s' $(seq 1 $((33 - ${#runtime_session} - 1))))"
-          fi
           if [ -n "${DISPATCH_PROMPT}" ]; then ask="${DISPATCH_PROMPT}"; else ask="${COMMENT#/factory }"; fi
           url="https://github.com/${REPO}/$([ "${kind}" = pr ] && echo pull || echo issues)/${NUMBER}"
-          workflow_file="${WORKFLOW%@*}"
-          # jq builds the JSON, so the comment's text is data, never shell or JSON syntax.
-          jq -n --arg prompt "${ask}
-
+          # The ingress's token, for this deployment's audience. Masked, and kept in a file
+          # readable only by this job's user; it never reaches the log.
+          token="$(curl -fsS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUDIENCE}" | jq -r .value)"
+          echo "::add-mask::${token}"
+          umask 077
+          # jq builds the JSON, so the comment's text is data, never shell or JSON syntax. The
+          # ingress joins the item's session (issue:<n> / pr:<n>), the one a mention would use.
+          jq -n --arg token "${token}" --arg session "${kind}:${NUMBER}" --arg prompt "${ask}
           (Requested from GitHub Actions on ${url}. Reply there.)" \
-            --arg session "${session}" --arg source "github-actions:${REPO}/${workflow_file##*/}" \
-            '{prompt: $prompt, sessionId: $session, triggerSource: $source}' > payload.json
-          echo "SESSION_ID=${session}" >> "${GITHUB_ENV}"
-          echo "RUNTIME_SESSION_ID=${runtime_session}" >> "${GITHUB_ENV}"
-
+            '{token: $token, prompt: $prompt, session: $session}' > "${RUNNER_TEMP}/event.json"
       - name: Assume the factory's invoke role
         uses: aws-actions/configure-aws-credentials@v6 # pin to a reviewed commit SHA
         with:
@@ -95,19 +93,22 @@ jobs:
           aws-region: ${{ vars.FACTORY_REGION }}
           role-duration-seconds: 900
           mask-aws-account-id: true
-
       - name: Start the run
         env:
-          RUNTIME_ARN: ${{ vars.FACTORY_RUNTIME_ARN }}
+          FUNCTION: ${{ vars.FACTORY_INGRESS_FUNCTION }}
         run: |
           set -euo pipefail
-          aws bedrock-agentcore invoke-agent-runtime \
-            --agent-runtime-arn "${RUNTIME_ARN}" \
-            --runtime-session-id "${RUNTIME_SESSION_ID}" \
-            --content-type application/json \
-            --payload fileb://payload.json \
-            response.json > /dev/null
-          # A fire-and-forget launch answers {"status": "accepted", "taskId": ...}; the agent replies
-          # on the issue or pull request itself.
-          jq -e '.status == "accepted"' response.json > /dev/null || { cat response.json; exit 1; }
-          echo "started task $(jq -r .taskId response.json) in session ${SESSION_ID}"
+          aws lambda invoke --function-name "${FUNCTION}" \
+            --cli-binary-format raw-in-base64-out \
+            --payload "fileb://${RUNNER_TEMP}/event.json" \
+            --cli-read-timeout 340 \
+            "${RUNNER_TEMP}/response.json" > /dev/null
+          rm -f "${RUNNER_TEMP}/event.json"
+          # {"statusCode": 200, "status": "accepted", ...} started the run; the agent replies on the
+          # issue or pull request itself. 202 "starting" means it may have started: re-running this
+          # attempt is safe (the factory ignores a repeated launch of the same run attempt).
+          code="$(jq -r .statusCode "${RUNNER_TEMP}/response.json")"
+          case "${code}" in
+            200|202) echo "$(jq -r '.status' "${RUNNER_TEMP}/response.json") in session $(jq -r '.sessionId' "${RUNNER_TEMP}/response.json")" ;;
+            *) echo "::error::the factory refused the run (${code}): $(jq -r '.error // "no detail"' "${RUNNER_TEMP}/response.json")"; exit 1 ;;
+          esac
