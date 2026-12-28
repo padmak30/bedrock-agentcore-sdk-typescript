@@ -119,4 +119,4 @@ Attaches an existing session ID so `generateLiveViewUrl()` can be called without
 
 ## Troubleshooting
 
-See [docs/BROWSER_LIVE_VIEW.md](../../../docs/BROWSER_LIVE_VIEW.md#troubleshooting) for common issues and solutions.
+See [docs/BROWSER_LIVE_VIEW.md](../../../../docs/BROWSER_LIVE_VIEW.md#troubleshooting) for common issues and solutions.
